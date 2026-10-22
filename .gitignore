@@ -5,13 +5,16 @@ __pycache__/
 .Python
 .env
 .venv/
+.venv_build/
 venv/
 env/
 *.egg-info/
 dist/
 build/
 *.spec
+!build_exe.spec
 .minicursor_uploads/
+.workagent_uploads/
 .idea/
 .vscode/
 *.log

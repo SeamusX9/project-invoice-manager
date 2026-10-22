@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""中国增值税电子发票 / 全电发票 PDF 解析。"""
+"""中国增值税电子发票 / 全电发票 PDF 解析（兼容单页与多页明细）。"""
 from __future__ import annotations
 
 import re
@@ -19,8 +19,10 @@ DATE_ISO_RE = re.compile(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})")
 SKIP_ITEM_LABELS = {
     "项目名称", "规格型号", "单位", "数量", "单价", "金额", "税额",
     "税率/征收率", "税率", "征收率", "单", "位", "数", "量", "金", "额", "税",
-    "合", "计", "货物或应税劳务、服务名称", "货物或应税劳务名称",
+    "合", "计", "小", "货物或应税劳务、服务名称", "货物或应税劳务名称",
 }
+
+ITEM_HEADER_LABELS = {"项目名称", "货物或应税劳务、服务名称", "货物或应税劳务名称"}
 
 
 @dataclass
@@ -136,11 +138,11 @@ def _extract_words(page: fitz.Page, page_index: int) -> list[Word]:
 
 
 def _find_labels(words: list[Word], *labels: str) -> list[Word]:
-    wanted = set(labels)
+    wanted = {x.rstrip("：:") for x in labels}
     hits: list[Word] = []
     for w in words:
-        raw = w.text.replace(" ", "")
-        if raw in wanted or raw.rstrip("：:") in {x.rstrip("：:") for x in wanted}:
+        raw = w.text.replace(" ", "").rstrip("：:")
+        if raw in wanted or w.text.replace(" ", "") in labels:
             hits.append(w)
     return hits
 
@@ -197,6 +199,25 @@ def _col_of(w: Word) -> str:
     return "tax"
 
 
+def _item_header_y(words: list[Word]) -> float | None:
+    ys = [w.y0 for w in words if w.text in ITEM_HEADER_LABELS]
+    return min(ys) if ys else None
+
+
+def _page_item_end_y(words: list[Word], header_y: float) -> float | None:
+    """明细区下界：优先「小计」，否则「合计」。"""
+    xiao = [w.y0 for w in words if w.text == "小" and w.xc < 130 and w.y0 > header_y + 20]
+    if xiao:
+        return min(xiao)
+    he = [w.y0 for w in words if w.text == "合" and w.xc < 130 and w.y0 > header_y + 20]
+    if he:
+        return min(he)
+    yen = [w.y0 for w in words if w.text.startswith(("¥", "￥")) and w.y0 > header_y + 20]
+    if yen:
+        return min(yen)
+    return None
+
+
 def _item_starts(region: list[Word]) -> list[float]:
     """优先按税收分类简称「*类别*名称」切分明细；否则按税率所在行切分。"""
     starts: list[float] = []
@@ -229,7 +250,6 @@ def _parse_item_chunk(chunk: list[Word], row_no: int) -> InvoiceItem:
             continue
         col = _col_of(w)
         if col == "tax_rate" and not RATE_RE.match(w.text.replace(" ", "")):
-            # 误分到税率列的其它文字
             if MONEY_RE.match(w.text):
                 col = "tax" if w.xc > 500 else "amount"
             else:
@@ -260,33 +280,76 @@ def _parse_item_chunk(chunk: list[Word], row_no: int) -> InvoiceItem:
     )
 
 
-def _parse_items(words: list[Word], header_y: float, total_y: float) -> list[InvoiceItem]:
+def _orphan_name_prefix(region: list[Word], first_start: float | None) -> str:
+    """页首在首个「*项目」之前的名称续行（跨页折行）。"""
+    if first_start is None:
+        upper = region
+    else:
+        upper = [w for w in region if w.y0 < first_start - 0.5]
+    if not upper:
+        return ""
+    # 若续行区已有金额/税率，说明是独立残缺行，不当作上一页续写
+    for w in upper:
+        if RATE_RE.match(w.text.replace(" ", "")) or (
+            MONEY_RE.match(w.text) and _col_of(w) in {"amount", "tax", "qty", "price"}
+        ):
+            return ""
+    name_parts = [w for w in upper if _col_of(w) in {"name", "spec"} and w.text not in SKIP_ITEM_LABELS]
+    name_parts.sort(key=lambda x: (x.y0, x.x0))
+    return _join(w.text for w in name_parts)
+
+
+def _parse_page_items(words: list[Word]) -> tuple[str, list[InvoiceItem]]:
+    """解析单页明细，返回 (页首名称续写, 本页完整/半截明细行)。"""
+    header_y = _item_header_y(words)
+    if header_y is None:
+        return "", []
+    end_y = _page_item_end_y(words, header_y)
+    if end_y is None:
+        end_y = max((w.y0 for w in words), default=header_y) + 1
+
     region = [
         w for w in words
-        if header_y + 5 < w.y0 < total_y - 2
+        if header_y + 5 < w.y0 < end_y - 2
         and w.text not in SKIP_ITEM_LABELS
         and not w.text.startswith("¥")
         and not w.text.startswith("￥")
         and w.xc < 590
     ]
     starts = _item_starts(region)
+    prefix = _orphan_name_prefix(region, starts[0] if starts else None)
     if not starts:
-        return []
+        return prefix, []
+
     items: list[InvoiceItem] = []
     for i, y0 in enumerate(starts):
-        y1 = starts[i + 1] if i + 1 < len(starts) else total_y
+        y1 = starts[i + 1] if i + 1 < len(starts) else end_y
         chunk = [w for w in region if y0 - 2 <= w.y0 < y1 - 0.5]
-        item = _parse_item_chunk(chunk, i + 1)
-        if item.name or item.amount:
+        item = _parse_item_chunk(chunk, 0)
+        if item.name or item.amount or item.tax:
             items.append(item)
-    return items
+    return prefix, items
+
+
+def _merge_page_items(all_pages: list[tuple[str, list[InvoiceItem]]]) -> list[InvoiceItem]:
+    merged: list[InvoiceItem] = []
+    for prefix, page_items in all_pages:
+        if prefix:
+            if merged:
+                merged[-1].name = _join([merged[-1].name, prefix])
+            elif page_items:
+                # 极罕见：首页无续写无「*」起始，挂到第一行
+                page_items[0].name = _join([prefix, page_items[0].name])
+        merged.extend(page_items)
+    for i, it in enumerate(merged, 1):
+        it.row_no = i
+    return merged
 
 
 def _parse_remark_kv(remark: str, inv: Invoice) -> None:
     if not remark:
         return
     text = remark.replace("；", ";")
-    # 银行账号 紧跟在 开户银行 之后，用最近一次银行字段决定归属
     last_bank_side = ""
     for seg in re.split(r"[;\n]+", text):
         seg = seg.strip().strip("；;、")
@@ -336,92 +399,89 @@ def _parse_remark_kv(remark: str, inv: Invoice) -> None:
             inv.reviewer = val
 
 
-def _layout_parse(words: list[Word], page_width: float) -> Invoice:
-    inv = Invoice()
-    mid = page_width / 2
-    text = _full_text(words)
+def _pick_heji_y(words: list[Word]) -> float | None:
+    """全票「合计」行：优先紧挨价税合计之上的「合」。"""
+    jshj = [w for w in words if "价税合计" in w.text]
+    if jshj:
+        jy = min(w.y0 for w in jshj)
+        hes = [w.y0 for w in words if w.text == "合" and w.xc < 130 and w.y0 < jy]
+        if hes:
+            return max(hes)
+    hes = [w.y0 for w in words if w.text == "合" and w.xc < 130]
+    return max(hes) if hes else None
 
-    type_hits = [w for w in words if "发票" in w.text and w.y0 < 60 and len(w.text) >= 4]
-    if type_hits:
-        type_hits.sort(key=lambda w: w.y0)
-        inv.invoice_type = type_hits[0].text
 
-    for label in _find_labels(words, "发票号码：", "发票号码:"):
-        inv.invoice_number = _right_of(label, words, ytol=6)
-        break
-    for label in _find_labels(words, "发票代码：", "发票代码:"):
-        inv.invoice_code = _right_of(label, words, ytol=6)
-        break
-    for label in _find_labels(words, "开票日期：", "开票日期:"):
-        inv.issue_date = parse_date(_right_of(label, words, ytol=8))
-        break
-    for label in _find_labels(words, "校验码：", "校验码:"):
-        inv.check_code = _right_of(label, words, ytol=8)
-        break
-    for label in _find_labels(words, "机器编号：", "机器编号:"):
-        inv.machine_no = _right_of(label, words, ytol=8)
-        break
-    for label in _find_labels(words, "开票人：", "开票人:"):
-        inv.issuer = _right_of(label, words, ytol=6)
-        break
+def _fill_totals(inv: Invoice, words: list[Word]) -> None:
+    heji_y = _pick_heji_y(words)
+    if heji_y is None:
+        return
 
-    name_labels = _find_labels(words, "名称：", "名称:")
-    for label in name_labels:
-        value = _right_of(label, words, ytol=6, xmax=label.x0 + 250)
-        if label.xc < mid:
-            if not inv.buyer_name:
-                inv.buyer_name = value
-        else:
-            if not inv.seller_name:
-                inv.seller_name = value
+    # 「小计」行排除，避免把分页小计当成合计
+    xiao_ys = {round(w.y0, 0) for w in words if w.text == "小" and w.xc < 130}
+    yen_words = [
+        w for w in words
+        if w.text.startswith(("¥", "￥"))
+        and abs(w.y0 - heji_y) < 12
+        and round(w.y0, 0) not in xiao_ys
+    ]
+    # 若合与金额略错位，放宽到合计附近且不在小计行
+    if len(yen_words) < 2:
+        yen_words = [
+            w for w in words
+            if w.text.startswith(("¥", "￥"))
+            and heji_y - 8 <= w.y0 <= heji_y + 6
+        ]
+    yen_words.sort(key=lambda w: w.x0)
+    if len(yen_words) >= 1:
+        inv.amount = parse_money(yen_words[0].text)
+    if len(yen_words) >= 2:
+        inv.tax = parse_money(yen_words[-1].text)
 
-    tax_ids = [w for w in words if TAX_ID_RE.match(w.text) and 80 < w.y0 < 200]
-    for w in tax_ids:
-        if w.xc < mid and not inv.buyer_tax_id:
-            inv.buyer_tax_id = w.text
-        elif w.xc >= mid and not inv.seller_tax_id:
-            inv.seller_tax_id = w.text
-
-    header_candidates = [w for w in words if w.text in {"项目名称", "货物或应税劳务、服务名称", "货物或应税劳务名称"}]
-    header_y = min((w.y0 for w in header_candidates), default=140)
-
-    heji = [w for w in words if w.text == "合" and w.xc < 130 and w.y0 > header_y]
-    total_y = min((w.y0 for w in heji), default=0)
-    if not total_y:
-        yen = [w for w in words if w.text.startswith(("¥", "￥")) and w.y0 > header_y]
-        total_y = min((w.y0 for w in yen), default=max((w.y0 for w in words), default=300))
-
-    inv.items = _parse_items(words, header_y, total_y)
-
-    yen_words = [w for w in words if w.text.startswith(("¥", "￥")) and w.y0 >= total_y - 4]
-    yen_words.sort(key=lambda w: (w.y0, w.x0))
-    # 合计行两个金额：金额、税额；下一行价税合计小写
-    row1 = [w for w in yen_words if abs(w.y0 - yen_words[0].y0) < 8] if yen_words else []
-    if len(row1) >= 1:
-        inv.amount = parse_money(row1[0].text)
-    if len(row1) >= 2:
-        inv.tax = parse_money(row1[-1].text)
-    rest = [w for w in yen_words if row1 and w.y0 - row1[0].y0 > 8]
-    if rest:
-        inv.total = parse_money(rest[0].text)
+    jshj_y = max((w.y0 for w in words if "价税合计" in w.text), default=heji_y)
+    total_yen = [
+        w for w in words
+        if w.text.startswith(("¥", "￥")) and abs(w.y0 - jshj_y) < 12 and w.xc > 350
+    ]
+    if total_yen:
+        total_yen.sort(key=lambda w: w.x0)
+        inv.total = parse_money(total_yen[-1].text)
     elif inv.amount and inv.tax:
         try:
             inv.total = f"{float(inv.amount) + float(inv.tax):.2f}"
         except ValueError:
             pass
 
-    cn_hits = [w for w in words if re.search(r"[零壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元整分角]", w.text)
-               and "价税" not in w.text and w.y0 > total_y]
+    cn_hits = [
+        w for w in words
+        if re.search(r"[零壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元整分角]", w.text)
+        and "价税" not in w.text
+        and w.y0 >= heji_y - 2
+    ]
     if cn_hits:
-        cn_hits.sort(key=lambda w: (w.y0, w.x0))
-        y = cn_hits[0].y0
-        inv.total_cn = _join(w.text for w in cn_hits if abs(w.y0 - y) < 8)
+        cn_hits.sort(key=lambda w: (w.page, w.y0, w.x0))
+        # 取价税合计附近那一行
+        near = [w for w in cn_hits if abs(w.y0 - jshj_y) < 15]
+        use = near or cn_hits
+        y = use[0].y0
+        page = use[0].page
+        inv.total_cn = _join(w.text for w in use if w.page == page and abs(w.y0 - y) < 8)
 
-    issuer_y = min((w.y0 for w in _find_labels(words, "开票人：", "开票人:")), default=10**9)
-    jshj_y = max((w.y0 for w in words if "价税合计" in w.text), default=total_y)
-    remark_top = jshj_y + 10
+
+def _fill_remark(inv: Invoice, words: list[Word]) -> None:
+    jshj = [w for w in words if "价税合计" in w.text]
+    if not jshj:
+        return
+    # 备注通常只在末页
+    last_page = max(w.page for w in jshj)
+    page_words = [w for w in words if w.page == last_page]
+    jshj_y = max(w.y0 for w in page_words if "价税合计" in w.text)
+    issuer_y = min(
+        (w.y0 for w in _find_labels(page_words, "开票人：", "开票人:")),
+        default=10**9,
+    )
+    remark_top = jshj_y + 8
     remark_parts: list[Word] = []
-    for w in words:
+    for w in page_words:
         if not (remark_top < w.y0 < issuer_y - 4):
             continue
         if w.xc < 28 and w.text in {"备", "注"}:
@@ -430,9 +490,11 @@ def _layout_parse(words: list[Word], page_width: float) -> Invoice:
             continue
         if w.text.startswith(("¥", "￥")):
             continue
+        # 排除误入的明细残片（带 *类别*）
+        if w.text.startswith("*"):
+            continue
         remark_parts.append(w)
     remark_parts.sort(key=lambda w: (w.y0, w.x0))
-    # 按行拼接
     lines: list[str] = []
     current_y = None
     buf: list[str] = []
@@ -449,11 +511,65 @@ def _layout_parse(words: list[Word], page_width: float) -> Invoice:
     inv.remark = "\n".join(x.strip() for x in lines if x.strip())
     _parse_remark_kv(inv.remark, inv)
 
+
+def _layout_parse(pages_words: list[list[Word]], page_width: float) -> Invoice:
+    inv = Invoice()
+    mid = page_width / 2
+    words = [w for pw in pages_words for w in pw]
+    text = _full_text(words)
+    first = pages_words[0] if pages_words else []
+
+    type_hits = [w for w in first if "发票" in w.text and w.y0 < 60 and len(w.text) >= 4]
+    if type_hits:
+        type_hits.sort(key=lambda w: w.y0)
+        inv.invoice_type = type_hits[0].text
+
+    for label in _find_labels(first, "发票号码：", "发票号码:"):
+        inv.invoice_number = _right_of(label, first, ytol=6)
+        break
+    for label in _find_labels(first, "发票代码：", "发票代码:"):
+        inv.invoice_code = _right_of(label, first, ytol=6)
+        break
+    for label in _find_labels(first, "开票日期：", "开票日期:"):
+        inv.issue_date = parse_date(_right_of(label, first, ytol=8))
+        break
+    for label in _find_labels(first, "校验码：", "校验码:"):
+        inv.check_code = _right_of(label, first, ytol=8)
+        break
+    for label in _find_labels(first, "机器编号：", "机器编号:"):
+        inv.machine_no = _right_of(label, first, ytol=8)
+        break
+    for label in _find_labels(words, "开票人：", "开票人:"):
+        inv.issuer = _right_of(label, words, ytol=6)
+        break
+
+    name_labels = _find_labels(first, "名称：", "名称:")
+    for label in name_labels:
+        value = _right_of(label, first, ytol=6, xmax=label.x0 + 250)
+        if label.xc < mid:
+            if not inv.buyer_name:
+                inv.buyer_name = value
+        else:
+            if not inv.seller_name:
+                inv.seller_name = value
+
+    tax_ids = [w for w in first if TAX_ID_RE.match(w.text) and 80 < w.y0 < 200]
+    for w in tax_ids:
+        if w.xc < mid and not inv.buyer_tax_id:
+            inv.buyer_tax_id = w.text
+        elif w.xc >= mid and not inv.seller_tax_id:
+            inv.seller_tax_id = w.text
+
+    page_item_parts = [_parse_page_items(pw) for pw in pages_words]
+    inv.items = _merge_page_items(page_item_parts)
+
+    _fill_totals(inv, words)
+    _fill_remark(inv, words)
+
     m = re.search(r"下载次数[:：]?\s*(\d+)", text)
     if m:
         inv.download_count = m.group(1)
 
-    # 正则补缺
     if not inv.invoice_number:
         inv.invoice_number = _regex_field(text, r"发票号码[:：]\s*(\d{8,20})", r"\b(\d{20})\b")
     if not inv.invoice_code:
@@ -483,15 +599,16 @@ def parse_invoice_pdf(path: str | Path) -> Invoice:
         if doc.is_encrypted and not doc.authenticate(""):
             inv.error = "PDF 已加密，无法读取"
             return inv
-        all_words: list[Word] = []
+        pages_words: list[list[Word]] = []
         page_width = 595.0
         for i, page in enumerate(doc):
             page_width = float(page.rect.width)
-            all_words.extend(_extract_words(page, i))
+            pages_words.append(_extract_words(page, i))
+        all_words = [w for pw in pages_words for w in pw]
         if len(all_words) < 8:
             inv.error = "未能提取文字（可能是扫描件图片发票）"
             return inv
-        parsed = _layout_parse(all_words, page_width)
+        parsed = _layout_parse(pages_words, page_width)
         parsed.file_name = inv.file_name
         parsed.file_path = inv.file_path
         if not parsed.invoice_number and not parsed.buyer_name and not parsed.total:

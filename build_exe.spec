@@ -1,0 +1,70 @@
+# -*- mode: python ; coding: utf-8 -*-
+from pathlib import Path
+
+from PyInstaller.utils.hooks import collect_all, collect_data_files
+
+block_cipher = None
+root = Path(SPECPATH)
+
+ctk_datas, ctk_binaries, ctk_hidden = collect_all("customtkinter")
+dnd_datas = collect_data_files("tkinterdnd2")
+
+a = Analysis(
+    [str(root / "run.py")],
+    pathex=[str(root), str(root / "app")],
+    binaries=ctk_binaries,
+    datas=[
+        (str(root / "sea.ico"), "."),
+        *ctk_datas,
+        *dnd_datas,
+    ],
+    hiddenimports=[
+        "main",
+        "parser",
+        "exporter",
+        "verify",
+        "tkinterdnd2",
+        "PIL",
+        "pymupdf",
+        "fitz",
+        *ctk_hidden,
+    ],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[
+        "torch", "torchvision", "torchaudio", "tensorflow", "onnxruntime",
+        "transformers", "pandas", "scipy", "matplotlib", "cv2", "av",
+        "yt_dlp", "sympy", "IPython", "notebook", "pytest", "sqlalchemy",
+        "pyarrow", "sklearn", "numba", "llvmlite",
+    ],
+    win_no_prefer_redirects=False,
+    win_private_assemblies=False,
+    cipher=block_cipher,
+    noarchive=False,
+)
+
+pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.zipfiles,
+    a.datas,
+    [],
+    name="电子发票管理助手",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    runtime_tmpdir=None,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    icon=str(root / "sea.ico"),
+)
