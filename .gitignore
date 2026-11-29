@@ -13,8 +13,11 @@ dist/
 build/
 *.spec
 !build_exe.spec
+!build_project_exe.spec
 .minicursor_uploads/
 .workagent_uploads/
+data/
+*_项目.json
 .idea/
 .vscode/
 *.log
